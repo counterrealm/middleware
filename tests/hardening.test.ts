@@ -282,6 +282,27 @@ test('a CDN edge, a declared proxy or an undeclared one is never quarantined', a
   await proxied.settled()
 })
 
+test('CloudFront IPv6 edge is never quarantined while a direct IPv6 attacker still is', async () => {
+  const cfV6Cidr = CDN_EDGE_RANGES.cloudfront.split(' ').find((c) => c.includes(':'))
+  assert.ok(cfV6Cidr, 'CloudFront must include IPv6 ranges')
+  const cfV6Edge = `${cfV6Cidr.slice(0, cfV6Cidr.indexOf('/'))}1`
+  const directAttacker = '2001:db8:44:55::9'
+
+  const canary = await canaryFor(48)
+  const auth = { authorization: `Bearer ${canary}` }
+  const site = directEngine(plane)
+
+  // Canary replay arriving from a CloudFront IPv6 edge gets 401 on that request,
+  // but the edge itself is never quarantined so real visitors behind it still pass.
+  assert.equal(await site.status('/api/export', { peer: cfV6Edge, headers: auth }), 401)
+  assert.equal(await site.status('/api/orders', { peer: cfV6Edge }), 'pass')
+
+  // A direct IPv6 attacker replaying the same canary IS quarantined.
+  assert.equal(await site.status('/api/export', { peer: directAttacker, headers: auth }), 401)
+  assert.equal(await site.status('/api/orders', { peer: directAttacker }), 401)
+  await site.settled()
+})
+
 test('one IPv6 subscriber is one entry, however the address is written', async () => {
   const expires_at_ms = inAnHour()
   plane.behaviour.sync = {

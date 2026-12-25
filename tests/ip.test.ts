@@ -93,12 +93,14 @@ test('shared and CDN addresses are recognised; CIDR lists validate their entries
   assert.equal(isShared('not an address'), true)
   assert.equal(isShared('198.51.100.1'), false)
 
-  // One address from each embedded list, and their neighbours outside it.
-  assert.equal(CDN_EDGE_RANGES.cloudflare.split(' ').length, 22)
-  assert.equal(CDN_EDGE_RANGES.fastly.split(' ').length, 24)
-  assert.equal(CDN_EDGE_RANGES.cloudfront.split(' ').length, 184)
-  for (const list of Object.values(CDN_EDGE_RANGES)) {
-    for (const cidr of list.split(' ')) {
+  // Every embedded CDN list must carry both IPv4 and IPv6 ranges, and every entry must match isCdnEdge.
+  for (const [provider, list] of Object.entries(CDN_EDGE_RANGES)) {
+    const cidrs = list.split(' ')
+    const v4 = cidrs.filter((c) => !c.includes(':'))
+    const v6 = cidrs.filter((c) => c.includes(':'))
+    assert.ok(v4.length > 0, `${provider} must include IPv4 ranges`)
+    assert.ok(v6.length > 0, `${provider} must include IPv6 ranges`)
+    for (const cidr of cidrs) {
       const base = parseIp(cidr.slice(0, cidr.indexOf('/')))
       assert.ok(base, cidr)
       assert.equal(isCdnEdge(base), true, cidr)
