@@ -60,7 +60,7 @@ export function withCounterRealm<Req extends Request, Event, Result>(
       if (result.headers.get('x-middleware-next') === null) {
         engine.state.observeHeaders((name) => result.headers.get(name))
       }
-      return attachHookHeaders(engine, engineReq.pathname, engineReq.method, result)
+      return attachHookHeaders(engine, engineReq.pathname, engineReq.method, result, req.headers.get('user-agent'))
     }
     return result
   }

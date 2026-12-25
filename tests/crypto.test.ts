@@ -11,12 +11,14 @@ import {
   type TokenShape,
 } from '../src/crypto.js'
 import {
+  deriveDrillTrapPath,
   derivePathTemplates,
   matchHookPath,
   mintApiHop,
   mintArchiveHop,
   robotsTrapPaths,
   timeBucket,
+  verifyDrillTrapPath,
   verifyHopPath,
 } from '../src/paths.js'
 import { KEY_A, KEY_B, tenant } from './helpers.js'
@@ -307,4 +309,18 @@ test('drill marker: known-answer vector, both signers, five-minute window, tampe
   for (const junk of [null, '', 'x', `${now}.`, `${now}.${'g'.repeat(64)}`, `.${'a'.repeat(64)}`]) {
     assert.equal(await verifyDrillMarker(keys, junk), false)
   }
+})
+
+test('derived fire-drill trap path: Go parity known-answer vector, 2-hour window, per-tenant isolation', async () => {
+  const sampleKey = 'cr_live_0123456789ABCDEFGHIJKLMNOPQRSTUV'
+  const bucket = Math.floor(1798761600 / 3600) // 499656
+  const want = '/api/v1/reports/tsk-7442964c9c88e10d06ad14a7'
+  const keys = await deriveKeyring(sampleKey)
+  assert.equal(await deriveDrillTrapPath(keys, bucket), want)
+  assert.equal(await verifyDrillTrapPath(keys, want, bucket), true)
+  assert.equal(await verifyDrillTrapPath(keys, want, bucket + 1), true)
+  assert.equal(await verifyDrillTrapPath(keys, want, bucket + 2), false)
+  assert.equal(await verifyDrillTrapPath(keys, want, bucket - 1), false)
+  assert.equal(await verifyDrillTrapPath((await tenant(KEY_B)).keys, want, bucket), false)
+  assert.equal(await verifyDrillTrapPath(keys, `${want}x`, bucket), false)
 })

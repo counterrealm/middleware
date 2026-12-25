@@ -132,7 +132,7 @@ test('a quarantine list longer than one page is fetched in the same round, and a
 test('canary replay from a second address: the one local 401, then that address is contained', async () => {
   const { keys, templates } = await tenant(KEY_A)
   const site = app({ containmentScope: 'all' })
-  const probe = await site.send('/.env', '198.51.100.1')
+  const probe = await site.send(templates.openapiPath, '198.51.100.1')
   assert.equal(probe.status, 200)
   assert.equal(probe.headers.get('set-cookie'), null)
   const key = /API_KEY=(\S+)/.exec(await probe.text())![1]!
@@ -168,7 +168,7 @@ test('canary replay from a second address: the one local 401, then that address 
   // Trap paths keep answering, so the caller cannot tell it has been contained.
   const own = await mintApiHop(keys, templates, 1, 1042, await cohortOf(keys, '198.51.100.6'))
   assert.equal((await site.send(own, '198.51.100.6')).status, 200)
-  assert.equal((await site.send('/.env', '198.51.100.6')).status, 200)
+  assert.equal((await site.send(templates.sourcemapPath, '198.51.100.6')).status, 200)
 
   await site.settled()
   const alert = plane.events.find((e) => e.event_type === 'decoy_key_replay')!
@@ -212,9 +212,10 @@ test('canaryBehavior observe_only records the replay and lets the request throug
   assert.ok(plane.eventBatches.every((b) => b.local_401_blocks_delta === undefined))
 
   // On a trap path the decoy request names the canary's cohort; it must say the sender is not to be promoted.
-  assert.equal((await site.send('/.env', '198.51.100.6', { headers: { 'x-api-key': canary } })).status, 200)
+  const { templates } = await tenant(KEY_A)
+  assert.equal((await site.send(templates.openapiPath, '198.51.100.6', { headers: { 'x-api-key': canary } })).status, 200)
   assert.equal(plane.decoys.at(-1)!.no_attribution, true)
-  assert.equal((await site.send('/.env', '198.51.100.6')).status, 200)
+  assert.equal((await site.send(templates.openapiPath, '198.51.100.6')).status, 200)
   assert.equal(plane.decoys.at(-1)!.no_attribution, undefined)
   await site.settled()
 
@@ -248,7 +249,7 @@ test('removed option values still passed at runtime warn once and behave as bloc
 test('a contained client never reaches the app, even when the control plane is down', async (t) => {
   t.mock.method(console, 'warn', () => {})
   const { keys, templates } = await tenant(KEY_A)
-  const site = app()
+  const site = app({ dotfiles: true })
   await site.send('/api/x', '198.51.100.7', bearer(await mintToken(keys, 'jwt_like', { trapId: 5 }, 'sk_live_')))
   plane.behaviour.mode = '503'
   assert.equal((await site.send('/.env', '198.51.100.7')).status, 404)
@@ -260,14 +261,14 @@ test('a contained client never reaches the app, even when the control plane is d
 })
 
 test('strict privacy mode never sends a raw address', async () => {
+  const { keys, templates } = await tenant(KEY_A)
   const site = app({ privacyMode: 'strict' })
-  await site.send('/.env', '198.51.100.23')
-  await site.send('/.env', '2001:db8:4:5::9')
+  await site.send(templates.openapiPath, '198.51.100.23')
+  await site.send(templates.openapiPath, '2001:db8:4:5::9')
   await site.settled()
   assert.match(plane.decoys[0]!.client_ip_ref, /^[0-9a-f]{64}$/)
   assert.equal(plane.events[0]!.ip_is_hashed, true)
   assert.doesNotMatch(plane.calls.map((c) => c.raw).join(), /198\.51\.100\.23|2001:db8/)
-  const { keys } = await tenant(KEY_A)
   assert.equal(plane.decoys[1]!.client_ip_ref, toHex(await hmac(keys.ipSalt, '2001:db8:4:5::/64')))
 })
 
@@ -587,7 +588,7 @@ test('a stalled, trickling, failing or absent control plane fails open at about 
   t.mock.method(console, 'warn', () => {})
   const missing = () => new Response('app 404', { status: 404 })
   for (const mode of ['stall', 'trickle'] as const) {
-    const site = app({}, missing)
+    const site = app({ dotfiles: true }, missing)
     await site.send('/', '203.0.113.50')
     await site.settled()
     plane.behaviour.mode = mode
@@ -604,7 +605,7 @@ test('a stalled, trickling, failing or absent control plane fails open at about 
   plane.behaviour.mode = '503'
   const { keys, templates } = await tenant(KEY_A)
   for (const endpoint of [plane.url, 'http://127.0.0.1:1']) {
-    const site = app({ endpoint }, missing)
+    const site = app({ endpoint, dotfiles: true }, missing)
     assert.equal(await (await site.send('/.env')).text(), 'app 404')
     // A signed URL is ours whatever happens, so it never falls through to the app.
     const signed = await site.send(await mintApiHop(keys, templates, 1, 3, null))
@@ -649,7 +650,7 @@ test('withCounterRealm composes with an auth handler, and the fire drill does no
 })
 
 test('drill markers: both signers are accepted, a tampered one is not, and a drill is never held against the address', async () => {
-  const { keys } = await tenant(KEY_A)
+  const { keys, templates } = await tenant(KEY_A)
   const canary = await mintToken(keys, 'stripe_like', { trapId: 61 }, 'sk_live_')
   const { hkdfSync } = await import('node:crypto')
   const kAuth = Buffer.from(hkdfSync('sha256', KEY_A, 'counterrealm-v1', 'K_auth', 32))
@@ -674,7 +675,7 @@ test('drill markers: both signers are accepted, a tampered one is not, and a dri
     assert.equal(await replay.text(), LOCAL_401.body)
     assert.equal(await (await site.send('/api/v1/export', ip)).text(), 'app', name)
     // The same goes for trap paths: served, flagged, not counted.
-    assert.equal((await site.send('/.env', ip, { headers: { 'x-counterrealm-drill': value } })).status, 200)
+    assert.equal((await site.send(templates.openapiPath, ip, { headers: { 'x-counterrealm-drill': value } })).status, 200)
   }
   await site.settled()
   assert.equal(plane.events.filter((e) => e.event_type === 'verify_drill').length, 2)
@@ -700,7 +701,7 @@ test('drill markers: both signers are accepted, a tampered one is not, and a dri
 })
 
 test('signed bypass works for its own path only', async () => {
-  const site = app()
+  const site = app({ dotfiles: true })
   const headers = { 'x-counterrealm-bypass': await createBypassHeader(KEY_A, '/.env') }
   assert.equal(await (await site.send('/.env', '203.0.113.5', { headers })).text(), 'app')
   assert.notEqual(await (await site.send('/.git/config', '203.0.113.5', { headers })).text(), 'app')
@@ -839,7 +840,7 @@ test('probe grammar catches the listed files, in any encoding, and leaves real r
 test('a .git checkout: the files the renderer answers go to it as git_config; objects, hooks and a branch it does not have are the app\'s', async () => {
   const { keys } = await tenant(KEY_A)
   const appPage = '<!doctype html><title>Not found</title>'
-  const site = app({}, () => new Response(appPage, { status: 404, headers: { 'content-type': 'text/html; charset=utf-8' } }))
+  const site = app({ dotfiles: true }, () => new Response(appPage, { status: 404, headers: { 'content-type': 'text/html; charset=utf-8' } }))
   // What the renderer does: this checkout has one branch, and any loose file it does not have is a 404.
   const fileOf = (path: string) => decodeURIComponent(path).replace(/\/{2,}/g, '/').toLowerCase().split('/.git/').pop()!
   plane.behaviour.onDecoy = (request) => {
@@ -971,7 +972,7 @@ test('quarantineBehavior observe_only lets a quarantined address through and not
   const canary = await mintToken(keys, 'stripe_like', { trapId: 33 }, 'sk_live_')
   const [shared, other] = ['198.51.100.141', '198.51.100.142']
   plane.behaviour.sync = { quarantined_ips: [shared, other].map((ip_or_hash) => ({ ip_or_hash, expires_at_ms: inAnHour() })) }
-  const site = app({ quarantineBehavior: 'observe_only' }, (req) => new Response(`app:${req.method}`))
+  const site = app({ quarantineBehavior: 'observe_only', dotfiles: true }, (req) => new Response(`app:${req.method}`))
   await site.send('/', '203.0.113.1')
   await site.settled()
 
@@ -1050,7 +1051,7 @@ test('containmentScope api_only blocks APIs, Server Actions and mutations while 
   assert.equal(site.reached.length, 5)
 
   // Traps still return decoys.
-  assert.equal((await site.send('/.env', ip)).status, 200)
+  assert.equal((await site.send(templates.openapiPath, ip)).status, 200)
   assert.equal((await site.send(await mintApiHop(keys, templates, 1, 12, await cohortOf(keys, ip)), ip)).status, 200)
   await site.settled()
 })
@@ -1114,7 +1115,7 @@ test('mode observe_only: serves decoys and records telemetry without quarantinin
     return new Response(`app:${path}`, { headers: { 'content-type': 'text/html' } })
   })
 
-  const probe = await site.send('/.env', '198.51.100.31')
+  const probe = await site.send(templates.openapiPath, '198.51.100.31')
   assert.equal(probe.status, 200)
   const key = /API_KEY=(\S+)/.exec(await probe.text())![1]!
 
@@ -1154,16 +1155,17 @@ test('mode observe_only: serves decoys and records telemetry without quarantinin
 })
 
 test('quarantined_ips returned by /v1/decoy and /v1/events apply at once', async () => {
+  const { templates } = await tenant(KEY_A)
   const site = app()
   plane.behaviour.decoyQuarantinedIps = [{ ip_or_hash: '198.51.100.90', expires_at_ms: inAnHour() }]
-  assert.equal((await site.send('/.env', '198.51.100.91')).status, 200)
+  assert.equal((await site.send(templates.openapiPath, '198.51.100.91')).status, 200)
   // No sync in between.
   assert.equal((await site.send('/api/v1/orders', '198.51.100.90')).status, 401)
   assert.deepEqual(site.reached, [])
 
   plane.behaviour.decoyQuarantinedIps = []
   plane.behaviour.eventsQuarantinedIps = [{ ip_or_hash: '198.51.100.92', expires_at_ms: inAnHour() }]
-  await site.send('/.env', '198.51.100.93')
+  await site.send(templates.openapiPath, '198.51.100.93')
   await site.settled()
   assert.equal((await site.send('/api/v1/orders', '198.51.100.92')).status, 401)
   assert.deepEqual(site.reached, [])
@@ -1171,6 +1173,7 @@ test('quarantined_ips returned by /v1/decoy and /v1/events apply at once', async
 })
 
 test('hiveImmunity: an address on the cross-tenant list is refused on the first request', async () => {
+  const { templates } = await tenant(KEY_A)
   const epochKey = Buffer.alloc(32, 0x42)
   const hiveHash = (ip: string) => createHmac('sha256', epochKey).update(ip).digest().toString('base64url').slice(0, 16)
   const listed = '198.51.100.200'
@@ -1195,7 +1198,7 @@ test('hiveImmunity: an address on the cross-tenant list is refused on the first 
   }
   assert.equal(paths('/v1/sync').length, before)
   // Traps still answer for a listed address.
-  assert.equal((await site.send('/.env', listed)).status, 200)
+  assert.equal((await site.send(templates.openapiPath, listed)).status, 200)
   await site.settled()
   assert.equal(paths('/v1/decoy').length, 1)
 

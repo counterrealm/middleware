@@ -314,6 +314,35 @@ export async function verifyHopPath(
   return null
 }
 
+// --------------------------------------------------- fire-drill signed path
+
+const DRILL_TRAP_BASES = ['/api/v1', '/api/v2', '/v1', '/v2', '/svc', '/portal', '/catalog', '/gateway'] as const
+const DRILL_TRAP_COLLECTIONS = ['jobs', 'exports', 'tasks', 'reports', 'syncs', 'batches', 'runs', 'audits'] as const
+const DRILL_TRAP_PREFIXES = ['ref-', 'run-', 'job-', 'tsk-', 'exp-', 'syn-', 'rpt-', 'bat-'] as const
+
+/**
+ * Deterministic hourly-rotating 1st-hop trap path derived from K_drill, matching
+ * `auth.DeriveDrillTrapPathForBucket` on the control plane. Honoured only when
+ * a valid `x-counterrealm-drill` marker is also present on the request.
+ */
+export async function deriveDrillTrapPath(keys: Keyring, bucket = timeBucket()): Promise<string> {
+  const sum = await hmac(keys.drillMac, `drill-trap:${bucket}`)
+  const base = DRILL_TRAP_BASES[sum[0]! % DRILL_TRAP_BASES.length]!
+  const coll = DRILL_TRAP_COLLECTIONS[sum[1]! % DRILL_TRAP_COLLECTIONS.length]!
+  const pref = DRILL_TRAP_PREFIXES[sum[2]! % DRILL_TRAP_PREFIXES.length]!
+  return `${base}/${coll}/${pref}${toHex(sum.subarray(3, 15))}`
+}
+
+export async function verifyDrillTrapPath(keys: Keyring, pathname: string, bucket = timeBucket()): Promise<boolean> {
+  const path = pathname.includes('%') || pathname.includes('//') ? normalizePath(pathname) : pathname
+  const actual = encoder.encode(path)
+  for (const candidate of [bucket, bucket - 1]) {
+    const expected = encoder.encode(await deriveDrillTrapPath(keys, candidate))
+    if (constantTimeEqual(actual, expected)) return true
+  }
+  return false
+}
+
 // ------------------------------------------------------------ probe grammar
 
 // Only paths that no application serves on purpose. Dump extensions match at

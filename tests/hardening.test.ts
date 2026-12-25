@@ -65,8 +65,9 @@ test('with no ipSource or trustedProxies, a fetch runtime believes no address he
   }
 
   // An attacker replays a canary and walks the hop chain, naming the victim in every header there is.
+  const { templates } = await tenant(KEY_A)
   await assertLocal401(await send('/api/v1/export', { ...claims, authorization: `Bearer ${await canaryFor(81)}` }))
-  let next = '/.env'
+  let next = templates.miragePath
   for (let hop = 0; hop < 5; hop++) {
     const res = await send(next, claims)
     assert.equal(res.status, 200)
@@ -359,7 +360,7 @@ test('hop URLs minted for one cohort do not count against anyone else who loads 
   const blocked = async (ip: string) => (await site.send('/account', ip)).status === 401
 
   // What a decoy hands out is bound to whoever asked for it.
-  const page = await (await site.send('/.env', attacker)).text()
+  const page = await (await site.send(templates.miragePath, attacker)).text()
   const handed = /INTERNAL_JOBS_ENDPOINT=(\S+)/.exec(page)![1]!
   assert.equal((await verifyHopPath(keys, templates, handed))?.boundHash, attackerCohort)
 
@@ -403,7 +404,7 @@ test('hop URLs minted for one cohort do not count against anyone else who loads 
 
 test('a visitor sent to a shared trap URL is reported as not attributable, and a later replay does not touch them', async () => {
   const { keys, templates } = await tenant(KEY_A)
-  const site = app({ containmentScope: 'all' })
+  const site = app({ containmentScope: 'all', dotfiles: true })
   const [attacker, victim, replayer] = ['203.0.113.31', '203.0.113.32', '203.0.113.33']
   const shared = await mintArchiveHop(keys, templates, 1, 77, await cohortOf(keys, attacker))
 
@@ -490,7 +491,7 @@ test('a canary sent by a page, not by the client itself, is refused without quar
 
 test('canaries are looked for in Authorization, X-API-Key and Api-Key; in the query string only on trap paths; in cookies never', async () => {
   const canary = await canaryFor(49)
-  const site = app({}, (req) => new Response(`app:${new URL(req.url).search}`))
+  const site = app({ dotfiles: true }, (req) => new Response(`app:${new URL(req.url).search}`))
   const ip = '203.0.113.61'
   // An ordinary route's query string and cookies are the app's: not examined.
   assert.equal(await (await site.send(`/api/v1/export?api_key=${canary}`, ip)).text(), `app:?api_key=${canary}`)
@@ -523,7 +524,7 @@ test('nothing the control plane sends is served on an ordinary route', async () 
     // A compromised control plane tries to turn the whole site into "probe paths".
     extra_probe_patterns: ['/*', '/', '/login', '/api/*', '/api/v1/*', '/*/*', '/*/*/*'],
   }
-  const site = app({ containmentScope: 'all' }, (req) => new Response(`app:${new URL(req.url).pathname}`))
+  const site = app({ containmentScope: 'all', dotfiles: true }, (req) => new Response(`app:${new URL(req.url).pathname}`))
   await site.send('/', '203.0.113.1')
   await site.settled()
 
@@ -646,7 +647,7 @@ test('a contained caller\'s body, query string, cookie and token claims never le
 test('body preview, query and token summary are sent for verified trap endpoints only, and the preview can be turned off', async () => {
   const { keys, templates } = await tenant(KEY_A)
   const validJwt = await mintToken(keys, 'jwt_like', { trapId: 88, reconIpHash: 512 }, 'sk_live_')
-  const site = app()
+  const site = app({ dotfiles: true })
 
   // 1. Canary JWT on a mirage endpoint POST: body cut at 2,048 bytes; custom headers, but no credential, address or personal one.
   const res1 = await site.send(`${templates.miragePath}?tenant_id=101&sort=desc`, '198.51.100.70', {
@@ -724,7 +725,7 @@ test('body preview, query and token summary are sent for verified trap endpoints
 
 test('custom x- headers go to the decoy renderer on trap paths only: eight at most, 512 bytes in all, never a credential, address or platform header', async () => {
   const { keys, templates } = await tenant(KEY_A)
-  const site = app()
+  const site = app({ dotfiles: true })
   const ip = '198.51.100.130'
   const sent = () => plane.decoys.at(-1)!.probe_headers ?? {}
 
@@ -796,7 +797,7 @@ test('custom x- headers go to the decoy renderer on trap paths only: eight at mo
   assert.equal(plane.calls.length, calls)
 
   // 7. Header names are listed on trap paths and nowhere else, whoever asks; an oddly behaved reader is cleaned up after.
-  const engine = new Engine({ apiKey: KEY_A, endpoint: plane.url, trustedProxies: 1 })
+  const engine = new Engine({ apiKey: KEY_A, endpoint: plane.url, trustedProxies: 1, dotfiles: true })
   const work = background()
   let listings = 0
   const evaluate = (pathname: string, extra: Record<string, string> = {}, method = 'GET') => {
@@ -827,7 +828,7 @@ test('custom x- headers go to the decoy renderer on trap paths only: eight at mo
 
 test('keyed trap paths: the decoy request says which part of the decoy API was addressed, and trap events say their kind', async () => {
   const { keys, templates } = await tenant(KEY_A)
-  const site = app()
+  const site = app({ dotfiles: true })
   const ip = '198.51.100.90'
 
   // The path no longer contains a literal the control plane could match, so the middleware states it.
@@ -879,7 +880,7 @@ test('a binary decoy arrives byte for byte through the fetch and Next.js adapter
     if (request.path === templates.miragePath) return { status: 200, body: '{}', body_b64: binary }
     return null
   }
-  const site = app()
+  const site = app({ dotfiles: true })
   const ip = '198.51.100.110'
   const bytesOf = async (res: Response) => Buffer.from(await res.arrayBuffer())
 
@@ -913,7 +914,7 @@ test('a binary decoy arrives byte for byte through the fetch and Next.js adapter
   assert.equal(idx.headers.get('link'), null)
 
   // 4. The Next.js adapter serves the same bytes.
-  const next = withCounterRealm(() => new Response('app'), { apiKey: KEY_A, endpoint: plane.url, trustedProxies: 1 })
+  const next = withCounterRealm(() => new Response('app'), { apiKey: KEY_A, endpoint: plane.url, trustedProxies: 1, dotfiles: true })
   const work = background()
   const viaNext = (await next(new Request(`${ORIGIN}/backup.sql.gz`, { headers: { 'x-forwarded-for': ip } }), { waitUntil: work.waitUntil })) as Response
   assert.ok((await bytesOf(viaNext)).equals(gz))
@@ -1053,6 +1054,17 @@ test('hook headers go only on 200 HTML/JSON answers the adapter can see, and nev
   assert.equal(answered.headers.get('link'), `${appLink}, ${hookLink}`)
   await work.settled()
 
+  // Infrastructure healthcheck User-Agents omit X-SourceMap and Link across Fetch and Next.js nextHookPaths.
+  for (const ua of ['kube-probe/1.31', 'ELB-HealthChecker/2.0', 'Fly-Healthcheck', 'GoogleHC/1.0', 'Vercel/1.0', 'Checkly/1.0', 'DatadogSynthetics', 'Mozilla/5.0+(compatible; UptimeRobot/2.0; http://www.uptimerobot.com/)']) {
+    const res = await site.send('/page', '203.0.113.10', { headers: { 'user-agent': ua } })
+    assert.equal(res.headers.get('x-sourcemap'), null, ua)
+    assert.equal(res.headers.get('link'), appLink, ua)
+    for (const run of [withCounterRealm(async () => next(), listed), createFetchMiddleware(listed)] as Run[]) {
+      const cont = await run(new Request(`${ORIGIN}/pricing`, { headers: { 'x-forwarded-for': '203.0.113.11', 'user-agent': ua } }), event)
+      assert.deepEqual([...cont.headers], [['x-middleware-next', '1']], ua)
+    }
+  }
+
   // Off outside active mode, and on request.
   for (const options of [{ mode: 'observe_only' as const }, { mode: 'passthrough' as const }, { preemptiveHooks: false }]) {
     const off = app({ ...options, nextHookPaths: ['/page'] }, respond)
@@ -1073,7 +1085,7 @@ test('a 200 HTML/JSON decoy points at the tenant\'s other hooks, minted locally,
     headers: { 'content-type': reply.type, link: '<https://evil.example/spec>; rel="describedby"', 'x-sourcemap': '/evil.map' },
     body: '{"ok":true}',
   })
-  const site = app()
+  const site = app({ dotfiles: true })
   const pointers = async (path: string, init: RequestInit = {}) => {
     const res = await site.send(path, '203.0.113.90', init)
     return [res.status, res.headers.get('x-sourcemap'), res.headers.get('link')]
@@ -1100,7 +1112,7 @@ test('a 200 HTML/JSON decoy points at the tenant\'s other hooks, minted locally,
   await site.settled()
 
   reply = { status: 200, type: 'application/json' }
-  for (const options of [{ preemptiveHooks: false }, { mode: 'observe_only' as const }]) {
+  for (const options of [{ preemptiveHooks: false, dotfiles: true }, { mode: 'observe_only' as const, dotfiles: true }]) {
     const off = app(options)
     const res = await off.send('/.env', '203.0.113.91')
     assert.deepEqual([res.status, res.headers.get('x-sourcemap'), res.headers.get('link')], [200, null, null])
@@ -1109,7 +1121,7 @@ test('a 200 HTML/JSON decoy points at the tenant\'s other hooks, minted locally,
 })
 
 test('a decoy carries no header that every install sends', async () => {
-  const [a, b] = [app(), app({ apiKey: KEY_B })]
+  const [a, b] = [app({ dotfiles: true }), app({ apiKey: KEY_B, dotfiles: true })]
   const [resA, resB] = [await a.send('/.env', '203.0.113.92'), await b.send('/.git/config', '203.0.113.92')]
   const [tenantA, tenantB] = [await tenant(KEY_A), await tenant(KEY_B)]
   for (const [res, { templates }] of [[resA, tenantA], [resB, tenantB]] as const) {
@@ -1128,7 +1140,7 @@ test('a decoy carries no header that every install sends', async () => {
 test('a probe flood cannot hold more than two /v1/events posts open, and the queue is bounded', async (t) => {
   const warn = t.mock.method(console, 'warn', () => {})
   plane.behaviour.eventsDelayMs = 40
-  const flood = directEngine(plane, { trustedProxies: 0 })
+  const flood = directEngine(plane, { trustedProxies: 0, dotfiles: true })
   await Promise.all(
     Array.from({ length: 160 }, (_, i) => flood.run(`/.env.backup${i}`, { peer: `203.0.113.${(i % 200) + 1}` })),
   )
@@ -1146,7 +1158,7 @@ test('a probe flood cannot hold more than two /v1/events posts open, and the que
   // and after one failure the next attempt waits instead of being retried per request.
   plane.reset()
   plane.behaviour.mode = '401'
-  const down = directEngine(plane, { trustedProxies: 0 })
+  const down = directEngine(plane, { trustedProxies: 0, dotfiles: true })
   const total = MAX_QUEUED_EVENTS + 150
   for (let start = 0; start < total; start += 50) {
     const batch = Math.min(50, total - start)
@@ -1168,7 +1180,7 @@ test('the operator is told when the control plane rejects the key or cannot be r
   const { keys } = await tenant(KEY_A)
 
   plane.behaviour.mode = '401'
-  const rejected = app()
+  const rejected = app({ dotfiles: true })
   for (let i = 0; i < 12; i++) assert.equal(await (await rejected.send(`/.env.${i}`, '203.0.113.95')).text(), 'app')
   await rejected.settled()
   const auth = warnings(warn).filter((line) => /rejected the API key/.test(line))
@@ -1177,13 +1189,13 @@ test('the operator is told when the control plane rejects the key or cannot be r
   assert.match(auth[0]!, /COUNTERREALM_API_KEY/)
 
   plane.behaviour.mode = 'ok'
-  const unreachable = app({ endpoint: 'http://127.0.0.1:1' })
+  const unreachable = app({ endpoint: 'http://127.0.0.1:1', dotfiles: true })
   for (let i = 0; i < 5; i++) await unreachable.send(`/.env.${i}`, '203.0.113.96')
   await unreachable.settled()
   assert.equal(warnings(warn).filter((line) => /could not be reached/.test(line)).length, 1)
 
   plane.behaviour.mode = 'stall'
-  const slow = app()
+  const slow = app({ dotfiles: true })
   await slow.send('/', '203.0.113.97')
   await slow.settled()
   await Promise.all([slow.send('/.env', '203.0.113.97'), slow.send('/.git/config', '203.0.113.97')])
@@ -1191,7 +1203,7 @@ test('the operator is told when the control plane rejects the key or cannot be r
   assert.equal(warnings(warn).filter((line) => /did not answer in time/.test(line)).length, 1)
 
   plane.behaviour.mode = '503'
-  const failing = app()
+  const failing = app({ dotfiles: true })
   for (let i = 0; i < 3; i++) await failing.send(`/.env.${i}`, '203.0.113.98')
   await failing.settled()
   assert.equal(warnings(warn).filter((line) => /answered HTTP 503/.test(line)).length, 1)

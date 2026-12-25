@@ -43,6 +43,7 @@ import {
   normalizePath,
   robotsTrapPaths,
   timeBucket,
+  verifyDrillTrapPath,
   verifyHopPath,
   type PathTemplates,
   type ProbeKind,
@@ -148,6 +149,16 @@ export interface CounterRealmOptions {
    * Default true; false means no request body is ever read.
    */
   sendDecoyBodyPreview?: boolean
+  /**
+   * Treat static root probe filenames (`/.env*`, `/.git/*`, `/wp-config.php`,
+   * `/dump.sql`, `/terraform.tfstate`, and similar unsigned built-in probe
+   * paths) as trap paths. Default false so post-deploy CI/CD assertions,
+   * Nuclei exposure templates, SOC2 DAST scanners, and external cyber-rating
+   * crawlers see zero synthetic dotfile leaks out of the box, while signed
+   * `Link`, `X-SourceMap`, and `/robots.txt` paths remain active. Set true to
+   * opt back in to built-in static dotfile lures.
+   */
+  dotfiles?: boolean
 }
 
 export type WaitUntil = (promise: Promise<unknown>) => void
@@ -228,6 +239,7 @@ interface Config {
   hooks: boolean
   nextHookPaths: ReadonlySet<string>
   sendBodyPreview: boolean
+  dotfiles: boolean
   ip: IpConfig
   /** Things to tell the operator once, on the first request rather than at import. */
   notes: string[]
@@ -299,6 +311,14 @@ function isForwardedHeader(name: string): boolean {
 /** Trap kinds that accept writes, so the first bytes of the body say what was attempted. */
 const BODY_PREVIEW_KINDS = new Set<ProbeKind>(['mirage_endpoint', 'polymorphic_hop'])
 const JWT_META_KINDS = new Set<ProbeKind>(['mirage_endpoint'])
+
+/** Infrastructure healthchecks and synthetic monitors that must not receive hook headers. */
+const INFRA_HEALTHCHECK_UA =
+  /(?:^|[\s(;+])(?:kube-probe\/|elb-healthchecker\/|fly-healthcheck|googlehc\/|vercel|checkly|datadogsynthetics|uptimerobot)/i
+
+export function isInfraHealthcheckUserAgent(userAgent: string | null | undefined): boolean {
+  return Boolean(userAgent && INFRA_HEALTHCHECK_UA.test(userAgent))
+}
 
 /** `Sec-Fetch-Dest` values a page sets by embedding a URL, without its visitor choosing anything. */
 const SUBRESOURCE_DESTS = new Set([
@@ -403,6 +423,7 @@ function normalizeOptions(options: CounterRealmOptions): Config {
     hooks: mode === 'passthrough' ? false : typeof options.preemptiveHooks === 'boolean' ? options.preemptiveHooks : mode === 'active',
     nextHookPaths: new Set(Array.isArray(options.nextHookPaths) ? options.nextHookPaths.filter((p) => typeof p === 'string') : []),
     sendBodyPreview: options.sendDecoyBodyPreview !== false,
+    dotfiles: options.dotfiles === true,
     ip: { source, proxyHops, proxyCidrs, invalid, directlyExposed },
     notes,
   }
@@ -452,8 +473,10 @@ export class Engine {
     method: string,
     status: number,
     contentType: string | null | undefined,
+    userAgent?: string | null,
   ): boolean {
     if (!this.config.hooks || !this.cachedTemplates) return false
+    if (isInfraHealthcheckUserAgent(userAgent)) return false
     const upper = method.toUpperCase()
     if (upper !== 'GET' && upper !== 'HEAD') return false
     if (status !== 200) return false
@@ -467,9 +490,9 @@ export class Engine {
    * Nothing, unless the operator listed this exact path in `nextHookPaths`;
    * then `X-SourceMap` only. Never `Link`: Next.js would replace the route's own.
    */
-  continueHeaders(pathname: string, method: string): Record<string, string> {
+  continueHeaders(pathname: string, method: string, userAgent?: string | null): Record<string, string> {
     const hooks = this.hookHeaders()
-    if (!hooks || !this.config.nextHookPaths.has(pathname)) return {}
+    if (!hooks || !this.config.nextHookPaths.has(pathname) || isInfraHealthcheckUserAgent(userAgent)) return {}
     const upper = method.toUpperCase()
     return upper === 'GET' || upper === 'HEAD' ? { 'x-sourcemap': hooks.sourceMap } : {}
   }
@@ -553,18 +576,24 @@ export class Engine {
       return null
     }
 
+    const drill = await verifyDrillMarker(keys, headers.get('x-counterrealm-drill'))
+
     // 2. Is this path a trap? Only two things can make it one: a URL signed
-    // with this tenant's key, or the probe grammar compiled into the package.
+    // with this tenant's key, or (when `dotfiles: true`) the built-in probe
+    // grammar compiled into the package.
     const hop = await verifyHopPath(keys, templates, pathname)
     const hookKind = hop ? null : matchHookPath(templates, pathname)
-    const probeKind = hop || hookKind ? null : matchesSensitiveProbeGrammar(pathname)
+    const probeKind = hop || hookKind || !config.dotfiles ? null : matchesSensitiveProbeGrammar(pathname)
+    const drillTrap = !hop && !hookKind && !probeKind && drill && (await verifyDrillTrapPath(keys, pathname))
     const trap: Trap | null = hop
       ? { kind: hop.kind, signed: true, hopDepth: hop.hopDepth, trapId: hop.trapId }
       : hookKind
         ? { kind: hookKind, signed: true, hopDepth: 0, trapId: 0 }
         : probeKind
           ? { kind: probeKind, signed: false, hopDepth: 0, trapId: 0 }
-          : null
+          : drillTrap
+            ? { kind: 'polymorphic_hop', signed: true, hopDepth: 0, trapId: 1 }
+            : null
 
     // 3. Is the caller presenting a credential that only ever existed inside a decoy?
     // On ordinary routes only the credential headers are examined; never the
@@ -591,7 +620,6 @@ export class Engine {
     let quarantinableMemo: boolean | undefined
     const quarantinable = () =>
       (quarantinableMemo ??= client.verified && !relayed && !this.neverQuarantine(client.key, client.bytes!))
-    const drill = await verifyDrillMarker(keys, headers.get('x-counterrealm-drill'))
     const elsewhere = initiatedElsewhere(headers, req.host ?? req.hostname)
     /** May what this request does be held against the address it came from? */
     const attributable = () => !drill && !elsewhere && quarantinable()
@@ -980,7 +1008,13 @@ export class Engine {
         'cache-control': templates.cacheControl,
       }
       // Pointers to the tenant's other hooks, minted here; the control plane cannot set these headers.
-      if (this.config.hooks && decoy.status === 200 && (method === 'GET' || method === 'HEAD') && isHookContentType(headers['content-type'])) {
+      if (
+        this.config.hooks &&
+        decoy.status === 200 &&
+        (method === 'GET' || method === 'HEAD') &&
+        isHookContentType(headers['content-type']) &&
+        !isInfraHealthcheckUserAgent(req.headers.get('user-agent'))
+      ) {
         if (trap.kind !== 'sourcemap_mirage') headers['x-sourcemap'] = templates.sourcemapPath
         if (trap.kind !== 'openapi_gravity') headers.link = `<${templates.openapiPath}>; rel="describedby"`
       }

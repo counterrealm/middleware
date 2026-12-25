@@ -1,6 +1,6 @@
 {
   "name": "@counterrealm/middleware",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Fail-open request middleware that answers recon probes with signed decoys and contains clients that replay them.",
   "license": "MIT",
   "repository": { "type": "git", "url": "git+https://github.com/counterrealm/middleware.git" },

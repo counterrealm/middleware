@@ -2,13 +2,15 @@
 
 ![One loop in four steps. Customer requests flow through the middleware to your app the whole time. A recon agent asks for /.env and receives a fake file that carries a marked key. It presents that key to a real API route from a second address and gets a 401 from memory, without your app being called. Both addresses are then refused on API routes for two hours.](docs/how-it-works.gif)
 
-Inline request middleware for sites that get mapped by autonomous AI recon agents and rotating-proxy scanners. A probe for `/.env` or `/.git/config` gets a `200 OK` decoy where it expected a `403`: a config file, then the source map and the API it points to, each of which keeps answering and leads to the next. What the scanner reports from that trail is fabricated.
+Inline request middleware for sites that get mapped by autonomous AI recon agents and rotating-proxy scanners. Passive `Link` (`rel="describedby"`), `X-SourceMap`, and `/robots.txt` pointers route autonomous recon planners into tenant-signed `200 OK` decoys — a source map, an OpenAPI spec, and the live mirage endpoints they describe — each of which keeps answering and leads to the next. Static root dotfiles such as `/.env` and `/.git/config` stay untouched by default (`dotfiles: false`), so post-deploy CI/CD assertions, Nuclei templates, and SOC2 DAST scanners see zero synthetic dotfile leaks out of the box.
 
 Every decoy carries canary credentials, watermarked with keys derived from your API key (HKDF-SHA256). When one of them is presented to a real route, the middleware recognises it in memory and answers `401` in under a millisecond, before your app is called. The watermark also says which decoy the credential came from, so CounterRealm can link the addresses a rotating proxy used and contain them for two hours.
 
 - No runtime dependencies. Runs on Node.js 20+, Next.js, Bun, Hono and Cloudflare Workers.
 - Ordinary requests are decided in memory. Their bodies, cookies and query strings are never read, and nothing about them is sent anywhere.
-- A decoy is only ever served on a trap path: a built-in probe path, or a URL signed with your key. No ordinary route of your app is ever answered with generated content.
+- A decoy is only ever served on a trap path: a URL signed with your key (advertised via `Link`, `X-SourceMap`, and `/robots.txt`), or a built-in static dotfile probe path if you opt in with `dotfiles: true`. No ordinary route of your app is ever answered with generated content.
+- Static dotfiles (`/.env`, `/.git/config`, `/wp-config.php`, `/dump.sql`, `/terraform.tfstate`) pass straight through to your app (`404`) or upstream WAF (`403`) by default, keeping CI/CD gates and compliance scanners clean without extra exclusions.
+- Hook headers (`X-SourceMap`, `Link`) are automatically omitted for standard infrastructure healthcheck `User-Agent`s (`kube-probe/`, `ELB-HealthChecker/`, `Fly-Healthcheck`, `GoogleHC/`, `Vercel`, `Checkly`, `DatadogSynthetics`, `UptimeRobot`), while `<1ms` local `401` canary rejection stays active for every request.
 - An address is refused only on API routes by default, because one public address can be a whole office or a mobile carrier.
 - If CounterRealm is slow or down, probes reach your app as usual after 400 ms at most.
 
@@ -78,7 +80,7 @@ import { withCounterRealm } from '@counterrealm/middleware'
 export default withCounterRealm(clerkMiddleware(), { ipSource: 'vercel' })
 ```
 
-If you export a `config.matcher`, make sure it still covers `/robots.txt`, dotfiles such as `/.env`, and `/api`. Paths the matcher skips are not protected.
+If you export a `config.matcher`, make sure it still covers `/robots.txt`, `/api`, and (if you opt in to `dotfiles: true`) dotfiles such as `/.env`. Paths the matcher skips are not protected.
 
 ### Hono and Bun
 
@@ -181,9 +183,11 @@ An IPv6 client is contained as its `/64` network, because one subscriber usually
 | Presents a canary credential | Decoy | `401`, without calling your app |
 | From a contained address | Decoy | `401` on API routes, without calling your app. Pages are served as usual unless `containmentScope` is `'all'` |
 
-Of a `.git` directory, the files a checkout always has (`config`, `HEAD`, refs, logs, `index`) are answered; objects and hooks go to your app. A probe path for which CounterRealm has no decoy goes to your app too.
+By default (`dotfiles: false`), static root probe filenames such as `/.env`, `/.git/config`, `/wp-config.php`, `/dump.sql`, and `/terraform.tfstate` are not treated as trap paths and pass straight through to your app (typically `404`) or upstream WAF (`403`). Autonomous recon planners are hooked via tenant-signed `Link` (`rel="describedby"`), `X-SourceMap`, and `/robots.txt` paths instead, so CI/CD gates, Nuclei templates, and SOC2 compliance scanners never flag synthetic dotfile exposures.
 
-If CounterRealm cannot be reached within `timeoutMs`, no decoy is served: a probe path such as `/.env` goes to your app, as it would without the middleware. Signed links, and trap paths requested by a contained address or with a canary credential, get a plain `404`.
+When you opt in with `dotfiles: true`, built-in static probe filenames also serve decoys. Of a `.git` directory, the files a checkout always has (`config`, `HEAD`, refs, logs, `index`) are answered; objects and hooks go to your app. A probe path for which CounterRealm has no decoy goes to your app too.
+
+If CounterRealm cannot be reached within `timeoutMs`, no decoy is served: a static probe path (when `dotfiles: true`) goes to your app, as it would without the middleware. Signed links, and trap paths requested by a contained address or with a canary credential, get a plain `404`.
 
 The `401` is always the same response, produced from memory:
 
@@ -202,7 +206,7 @@ An address is contained for two hours when:
 - it presents a canary credential, or
 - it follows 3 signed API links or 5 signed archive links, minted for it, within 10 minutes.
 
-One request for `/.env` is recorded and answered with a decoy, but does not contain anyone. Containment affects everyone who shares the address, which is why it covers API routes only unless you widen it (see `containmentScope` under [Options](#options)).
+One request to a trap path is recorded and answered with a decoy, but does not contain anyone. Containment affects everyone who shares the address, which is why it covers API routes only unless you widen it (see `containmentScope` under [Options](#options)).
 
 Some requests are answered as above but never held against the address they came from, because the person at that address may not have chosen to make them:
 
@@ -226,7 +230,7 @@ Link: <an API description path unique to your key>; rel="describedby"
 
 They are added to:
 
-- your app's own `200` HTML and JSON responses to `GET` and `HEAD`, where the adapter can see the response: `createNodeMiddleware`, and `createFetchMiddleware` with `next`. An existing `Link` header is kept and extended. Other statuses, redirects, webhooks and other content types are left alone. Bodies are never read or buffered.
+- your app's own `200` HTML and JSON responses to `GET` and `HEAD`, where the adapter can see the response: `createNodeMiddleware`, and `createFetchMiddleware` with `next`. An existing `Link` header is kept and extended. Other statuses, redirects, webhooks, other content types, and standard infrastructure healthcheck `User-Agent`s (`kube-probe/`, `ELB-HealthChecker/`, `Fly-Healthcheck`, `GoogleHC/`, `Vercel`, `Checkly`, `DatadogSynthetics`, `UptimeRobot`) are left alone. Bodies are never read or buffered.
 - `200` HTML and JSON decoys.
 
 Next.js middleware cannot see the route's response, so there it adds nothing by default. List the routes that should carry the pointer in `nextHookPaths`:
@@ -269,6 +273,7 @@ Your file is kept as it is and only extended, and only when your app answers `20
 | `sendDecoyBodyPreview` | `true` | `false` means no request body is ever read, on any path. See the [privacy notice](#privacy-notice) |
 | `preemptiveHooks` | `true` in `'active'` mode | See [Hook headers](#hook-headers) |
 | `nextHookPaths` | `[]` | See [Hook headers](#hook-headers) |
+| `dotfiles` | `false` | Opt in to serving decoys on static root probe filenames (`/.env*`, `/.git/*`, `/wp-config.php`, `/dump.sql`, `/terraform.tfstate`). Left off by default so CI/CD gates, Nuclei, and SOC2 DAST scanners see normal `404`/`403` responses while signed `Link`, `X-SourceMap`, and `/robots.txt` paths hook recon planners |
 | `allowedHosts` | unset | See [robots.txt](#robotstxt) |
 | `hiveImmunity` | `false` | Also refuse addresses that replayed a canary credential against another CounterRealm customer. The first requests to a new instance wait for the list, up to `timeoutMs` |
 

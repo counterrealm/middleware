@@ -128,13 +128,19 @@ function withHeaders(response: Response, apply: (headers: Headers) => void): Res
  * "continue" response says nothing about the route's status or headers, so it
  * gets `X-SourceMap` only for paths the operator listed, and never `Link`.
  */
-export function attachHookHeaders(engine: Engine, pathname: string, method: string, response: Response): Response {
+export function attachHookHeaders(
+  engine: Engine,
+  pathname: string,
+  method: string,
+  response: Response,
+  userAgent?: string | null,
+): Response {
   if (response.headers.get('x-middleware-next') !== null) {
-    const sourceMap = engine.continueHeaders(pathname, method)['x-sourcemap']
+    const sourceMap = engine.continueHeaders(pathname, method, userAgent)['x-sourcemap']
     if (!sourceMap || response.headers.has('x-sourcemap')) return response
     return withHeaders(response, (headers) => headers.set('x-sourcemap', sourceMap))
   }
-  if (!engine.shouldInjectHooks(pathname, method, response.status, response.headers.get('content-type'))) return response
+  if (!engine.shouldInjectHooks(pathname, method, response.status, response.headers.get('content-type'), userAgent)) return response
   const hooks = engine.hookHeaders()
   if (!hooks) return response
   return withHeaders(response, (headers) => {
@@ -163,11 +169,12 @@ export function createFetchMiddleware(options: CounterRealmOptions = {}) {
       void upstream?.then((unused) => unused.body?.cancel()).catch(() => {})
       return toResponse(reply, req.method)
     }
-    if (!next) return passThrough(engine.continueHeaders(engineReq.pathname, engineReq.method))
+    const userAgent = req.headers.get('user-agent')
+    if (!next) return passThrough(engine.continueHeaders(engineReq.pathname, engineReq.method, userAgent))
     const response = await next()
     if (response) {
       engine.state.observeHeaders((name) => response.headers.get(name))
-      return attachHookHeaders(engine, engineReq.pathname, engineReq.method, response)
+      return attachHookHeaders(engine, engineReq.pathname, engineReq.method, response, userAgent)
     }
     return response
   }

@@ -151,8 +151,9 @@ function installHookInjector(engine: Engine, req: IncomingMessage, res: ServerRe
         const explicit = rest[headersIdx] as OutgoingHttpHeaders | readonly string[] | undefined
         const contentType =
           readExplicitHeader(explicit, 'content-type') ?? headerValueToString(this.getHeader('content-type'))
+        const userAgent = headerValueToString(req.headers['user-agent'])
         // The status is known here, so a 404, a redirect or an error never carries the hooks.
-        if (engine.shouldInjectHooks(pathname, method, statusCode, contentType)) {
+        if (engine.shouldInjectHooks(pathname, method, statusCode, contentType, userAgent)) {
           const hasSourceMap =
             readExplicitHeader(explicit, 'x-sourcemap') !== null || this.getHeader('x-sourcemap') !== undefined
           if (!hasSourceMap) {

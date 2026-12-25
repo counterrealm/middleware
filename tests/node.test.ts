@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict'
+import { createHmac, hkdfSync } from 'node:crypto'
 import { createRequire } from 'node:module'
 import { request, type IncomingMessage, type ServerResponse } from 'node:http'
 import { gunzipSync, gzipSync } from 'node:zlib'
 import { test } from 'node:test'
 import { createNodeMiddleware } from '../src/index.js'
 import type { CounterRealmOptions } from '../src/classify.js'
+import { mintToken } from '../src/crypto.js'
+import { deriveDrillTrapPath } from '../src/paths.js'
 import { inAnHour, KEY_A, listen, LOCAL_401, mockControlPlane, readBody, tenant } from './helpers.js'
 
 /** This machine's loopback is the "proxy" in these tests: the test client connects from it. */
@@ -32,6 +35,7 @@ function raw(base: string, path: string, headers: Record<string, string> = {}, m
 test('node adapter: request stream untouched, decoys, the one local 401, containment, robots.txt in process', async (t) => {
   const warn = t.mock.method(console, 'warn', () => {})
   const plane = await mockControlPlane()
+  const { templates } = await tenant(KEY_A)
   const middleware = createNodeMiddleware({
     apiKey: KEY_A,
     endpoint: plane.url,
@@ -57,10 +61,10 @@ test('node adapter: request stream untouched, decoys, the one local 401, contain
     // Only the list sync has gone out, and it carries nothing.
     assert.deepEqual(plane.calls.map((c) => [c.path, c.raw]), [['/v1/sync?cursor=', '']])
 
-    const probe = await send('/.env', '198.51.100.1')
+    const probe = await send(templates.openapiPath, '198.51.100.1')
     assert.equal(probe.headers.get('x-powered-by'), 'Express')
     const key = /API_KEY=(\S+)/.exec(await probe.text())![1]!
-    const head = await send('/.env', '198.51.100.1', { method: 'HEAD' })
+    const head = await send(templates.openapiPath, '198.51.100.1', { method: 'HEAD' })
     assert.equal(head.status, 200)
     assert.equal(await head.text(), '')
 
@@ -266,13 +270,14 @@ test('node adapter: behind a real proxy chain the client is found, a forged head
       res.writeHead(upstream.status, { 'content-type': upstream.headers.get('content-type') ?? 'text/plain' })
       res.end(await upstream.text())
     })
+    const { templates } = await tenant(KEY_A)
     try {
       const victim = '203.0.113.70'
       const attacker = '198.51.100.99'
       const via = (peer: string, headers: Record<string, string> = {}) =>
         fetch(`${proxy.url}/api/v1/export`, { headers: { 'x-test-peer': peer, ...headers } })
 
-      const probe = await fetch(`${proxy.url}/.env`, { headers: { 'x-test-peer': '198.51.100.1' } })
+      const probe = await fetch(`${proxy.url}${templates.openapiPath}`, { headers: { 'x-test-peer': '198.51.100.1' } })
       const canary = /API_KEY=(\S+)/.exec(await probe.text())![1]!
 
       // The attacker replays the canary, claiming in every header to be the victim.
@@ -451,7 +456,7 @@ test('node adapter: hooks only on 200 HTML/JSON, the app\'s Link kept, bodies ne
 
     // A canary replayed against an ordinary route: the local 401, body unread, no decoy round trip,
     // and it stays that way when the control plane is down.
-    const probe = await send('/.env', '198.51.100.51')
+    const probe = await send(templates.openapiPath, '198.51.100.51')
     const key = /API_KEY=(\S+)/.exec(await probe.text())![1]!
     const [reachedBefore, decoysBefore] = [reached.length, plane.decoys.length]
     const replay = await send('/api/v1/export', '198.51.100.52', {
@@ -488,7 +493,7 @@ test('node adapter: a binary decoy arrives byte for byte with its Content-Length
     if (request.path === '/.git/index') return { status: 200, headers: { 'content-type': 'application/octet-stream' }, body: '', body_b64: index.toString('base64') }
     return null
   }
-  const middleware = createNodeMiddleware({ apiKey: KEY_A, endpoint: plane.url, trustedProxies: 0 })
+  const middleware = createNodeMiddleware({ apiKey: KEY_A, endpoint: plane.url, trustedProxies: 0, dotfiles: true })
   const server = await listen((req, res) => middleware(req, res, () => void res.writeHead(404, { 'content-type': 'text/html' }).end('<h1>app 404</h1>')))
   t.after(() => server.close())
 
@@ -527,12 +532,13 @@ test('node adapter: custom x- headers on a trap path are forwarded in the order 
   t.mock.method(console, 'warn', () => {})
   const plane = await mockControlPlane()
   t.after(() => plane.close())
+  const { templates } = await tenant(KEY_A)
   const middleware = createNodeMiddleware({ apiKey: KEY_A, endpoint: plane.url, trustedProxies: 0 })
   const server = await listen((req, res) => middleware(req, res, () => void res.end('app')))
   t.after(() => server.close())
   const sent = () => plane.decoys.at(-1)!.probe_headers ?? {}
 
-  await raw(server.url, '/.env', {
+  await raw(server.url, templates.miragePath, {
     'X-Zone': 'eu-1', 'x-build-sig': 'ab12', 'Content-Type': 'text/plain', 'X-Plan-Tier': 'gold', cookie: 'sid=never-forward-this',
     'x-session-id': 'never-forward-this', 'x-real-ip': '203.0.113.9', 'x-wide': 'é'.repeat(65), 'x-long': 'v'.repeat(129), 'x-fits': 'é'.repeat(64),
   })
@@ -541,7 +547,7 @@ test('node adapter: custom x- headers on a trap path are forwarded in the order 
   ])
 
   // Ten arrive in descending order: the first eight to arrive go, not the first eight of the alphabet.
-  await raw(server.url, '/.env', Object.fromEntries(Array.from({ length: 10 }, (_, i) => [`x-n${9 - i}`, `v${9 - i}`])))
+  await raw(server.url, templates.miragePath, Object.fromEntries(Array.from({ length: 10 }, (_, i) => [`x-n${9 - i}`, `v${9 - i}`])))
   assert.deepEqual(Object.keys(sent()), ['x-n9', 'x-n8', 'x-n7', 'x-n6', 'x-n5', 'x-n4', 'x-n3', 'x-n2'])
 
   // An ordinary route: the app answers, no decoy is asked for, and nothing the caller sent leaves the process.
@@ -550,6 +556,132 @@ test('node adapter: custom x- headers on a trap path are forwarded in the order 
   await plane.idle()
   assert.equal(plane.decoys.length, 2)
   assert.ok(plane.calls.every((c) => !/never-forward-this|gold-9f2c|203\.0\.113\.9/.test(c.raw)))
+})
+
+test('node adapter: default dotfiles: false leaves static probe files to the app while signed hooks/robots serve decoys; dotfiles: true re-enables them', async (t) => {
+  const plane = await mockControlPlane()
+  t.after(() => plane.close())
+  const { keys, templates } = await tenant(KEY_A)
+
+  // Default options (dotfiles omitted -> false).
+  const defaultMw = createNodeMiddleware({ apiKey: KEY_A, endpoint: plane.url, trustedProxies: LOOPBACK_PROXY })
+  const reached: string[] = []
+  const defaultServer = await listen((req, res) => {
+    defaultMw(req, res, () => {
+      reached.push(req.url!)
+      if (req.url === '/') {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+        return void res.end('<html>ok</html>')
+      }
+      if (req.url === '/robots.txt') {
+        res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' })
+        return void res.end('User-agent: *\nAllow: /\n')
+      }
+      res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' })
+      res.end('app 404')
+    })
+  })
+  t.after(() => defaultServer.close())
+
+  // Static dotfiles pass straight through to the app's 404 with zero /v1/decoy calls.
+  const staticProbes = ['/.env', '/.env.production', '/.git/config', '/.git/HEAD', '/wp-config.php', '/dump.sql', '/terraform.tfstate', '/mcp.json']
+  for (const probePath of staticProbes) {
+    const res = await fetch(defaultServer.url + probePath, { headers: { 'x-forwarded-for': '198.51.100.10' } })
+    assert.equal(res.status, 404, probePath)
+    assert.equal(await res.text(), 'app 404', probePath)
+  }
+  assert.equal(plane.decoys.length, 0)
+  assert.deepEqual(reached, staticProbes)
+
+  // Link & X-SourceMap headers on GET / still point to working signed 200 decoys.
+  const home = await fetch(`${defaultServer.url}/`, { headers: { 'x-forwarded-for': '198.51.100.10' } })
+  assert.equal(home.status, 200)
+  const smPath = home.headers.get('x-sourcemap')
+  const linkHdr = home.headers.get('link')
+  assert.equal(smPath, templates.sourcemapPath)
+  assert.equal(linkHdr, `<${templates.openapiPath}>; rel="describedby"`)
+
+  for (const signedPath of [templates.sourcemapPath, templates.openapiPath]) {
+    const res = await fetch(defaultServer.url + signedPath, { headers: { 'x-forwarded-for': '198.51.100.10' } })
+    assert.equal(res.status, 200, signedPath)
+    assert.match(await res.text(), /API_KEY=/)
+  }
+
+  // /robots.txt appends only tenant-signed trap paths (zero static dotfiles).
+  const robotsText = await (await fetch(`${defaultServer.url}/robots.txt`)).text()
+  assert.doesNotMatch(robotsText, /\/\.env|\/\.git|wp-config|dump\.sql|terraform\.tfstate/i)
+  const signedLure = robotsText.split('\n').find((line) => /^Disallow: \/\S+[0-9a-f]{24}\/$/.test(line))?.slice('Disallow: '.length)
+  assert.ok(signedLure, 'expected signed lure Disallow line in robots.txt')
+  assert.equal((await fetch(defaultServer.url + signedLure, { headers: { 'x-forwarded-for': '198.51.100.10' } })).status, 200)
+
+  // K_drill fallback trap path works only with valid x-counterrealm-drill marker.
+  const drillPath = await deriveDrillTrapPath(keys)
+  assert.equal((await fetch(defaultServer.url + drillPath)).status, 404)
+  const kAuth = Buffer.from(hkdfSync('sha256', KEY_A, 'counterrealm-v1', 'K_auth', 32))
+  const kDrill = createHmac('sha256', kAuth).update('counterrealm-drill-v1').digest()
+  const ts = Math.floor(Date.now() / 1000)
+  const drillMarker = `${ts}.${createHmac('sha256', kDrill).update(`drill:${ts}`).digest('hex')}`
+  assert.equal((await fetch(defaultServer.url + drillPath, { headers: { 'x-counterrealm-drill': drillMarker } })).status, 200)
+
+  // Explicit opt-in: dotfiles: true serves 200 decoys on /.env and /.git/config.
+  const optInMw = createNodeMiddleware({ apiKey: KEY_A, endpoint: plane.url, trustedProxies: LOOPBACK_PROXY, dotfiles: true })
+  const optInServer = await listen((req, res) => optInMw(req, res, () => void res.writeHead(404).end('app 404')))
+  t.after(() => optInServer.close())
+  const envDecoy = await fetch(`${optInServer.url}/.env`, { headers: { 'x-forwarded-for': '198.51.100.11' } })
+  assert.equal(envDecoy.status, 200)
+  assert.match(await envDecoy.text(), /API_KEY=/)
+  assert.equal((await fetch(`${optInServer.url}/.git/config`, { headers: { 'x-forwarded-for': '198.51.100.11' } })).status, 200)
+  await plane.idle()
+})
+
+test('node adapter: omits X-SourceMap and Link on infrastructure healthcheck User-Agents while still rejecting canary credentials with 401', async (t) => {
+  const plane = await mockControlPlane()
+  t.after(() => plane.close())
+  const { keys, templates } = await tenant(KEY_A)
+  const canary = await mintToken(keys, 'stripe_like', { trapId: 77 }, 'sk_live_')
+  const middleware = createNodeMiddleware({ apiKey: KEY_A, endpoint: plane.url, trustedProxies: LOOPBACK_PROXY })
+  const server = await listen((req, res) => {
+    middleware(req, res, () => {
+      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' })
+      res.end('{"ok":true}')
+    })
+  })
+  t.after(() => server.close())
+
+  // Normal client gets both hook headers.
+  const normal = await fetch(`${server.url}/healthz`, {
+    headers: { 'x-forwarded-for': '203.0.113.20', 'user-agent': 'Mozilla/5.0 (compatible; ExampleClient/1.0)' },
+  })
+  assert.equal(normal.status, 200)
+  assert.equal(normal.headers.get('x-sourcemap'), templates.sourcemapPath)
+  assert.equal(normal.headers.get('link'), `<${templates.openapiPath}>; rel="describedby"`)
+
+  // Infrastructure healthcheck User-Agents get neither hook header, yet canary credentials still get 401.
+  const probeAgents = [
+    'kube-probe/1.31',
+    'ELB-HealthChecker/2.0',
+    'Fly-Healthcheck',
+    'GoogleHC/1.0',
+    'Vercel/1.0',
+    'Checkly/1.0 (https://www.checklyhq.com)',
+    'DatadogSynthetics',
+    'Mozilla/5.0+(compatible; UptimeRobot/2.0; http://www.uptimerobot.com/)',
+  ]
+  for (const ua of probeAgents) {
+    const res = await fetch(`${server.url}/healthz`, {
+      headers: { 'x-forwarded-for': '203.0.113.21', 'user-agent': ua },
+    })
+    assert.equal(res.status, 200, ua)
+    assert.equal(res.headers.get('x-sourcemap'), null, `${ua}: X-SourceMap must be omitted`)
+    assert.equal(res.headers.get('link'), null, `${ua}: Link must be omitted`)
+
+    const replay = await fetch(`${server.url}/api/v1/export`, {
+      headers: { 'x-forwarded-for': '198.51.100.77', 'user-agent': ua, authorization: `Bearer ${canary}` },
+    })
+    assert.equal(replay.status, 401, `${ua}: canary credential must still be rejected with 401`)
+    assert.equal(await replay.text(), LOCAL_401.body, ua)
+  }
+  await plane.idle()
 })
 
 test('the built package loads as ESM and CommonJS, imports nothing, and ships no source maps or local paths', async () => {
