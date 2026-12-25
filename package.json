@@ -1,0 +1,42 @@
+{
+  "name": "@counterrealm/middleware",
+  "version": "0.1.0",
+  "description": "Fail-open request middleware that answers recon probes with signed decoys and contains clients that replay them.",
+  "license": "MIT",
+  "repository": { "type": "git", "url": "git+https://github.com/counterrealm/middleware.git" },
+  "homepage": "https://github.com/counterrealm/middleware#readme",
+  "bugs": { "url": "https://github.com/counterrealm/middleware/issues" },
+  "type": "module",
+  "sideEffects": false,
+  "main": "./dist/cjs/index.js",
+  "module": "./dist/esm/index.js",
+  "types": "./dist/esm/index.d.ts",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./dist/esm/index.d.ts",
+        "default": "./dist/esm/index.js"
+      },
+      "require": {
+        "types": "./dist/cjs/index.d.ts",
+        "default": "./dist/cjs/index.js"
+      }
+    },
+    "./package.json": "./package.json"
+  },
+  "files": ["dist", "README.md", "LICENSE"],
+  "engines": { "node": ">=20.0.0" },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "npm run build && npm run typecheck && node --import tsx --test --test-timeout=120000 tests/*.test.ts",
+    "prepack": "npm run build"
+  },
+  "keywords": ["middleware", "nextjs", "security", "deception", "honeytoken", "edge"],
+  "dependencies": {},
+  "devDependencies": {
+    "@types/node": "^22.13.10",
+    "tsx": "^4.19.3",
+    "typescript": "~5.9.0"
+  }
+}
