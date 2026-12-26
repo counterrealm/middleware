@@ -128,8 +128,14 @@ export class State {
   syncCursor = ''
   /** 0 until the first sync has been started. */
   lastSyncMs = 0
+  syncInFlight = false
   firstSync: Promise<void> | null = null
   local401BlocksDelta = 0
+  /** Aggregate clean-traffic deltas piggybacked onto POST /v1/sync (zero PII/paths/IPs). */
+  pendingCleanRequests = 0
+  pendingCheckUs = 0
+  /** Local 401 blocks dropped before /v1/events (0 while every block reports via local_401_blocks_delta). */
+  pendingSuppressed401 = 0
   hiveEpochKeyRaw = ''
   hiveEpochKey: CryptoKey | null = null
   hiveHashes = new Set<string>()

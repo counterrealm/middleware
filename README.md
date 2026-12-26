@@ -7,14 +7,14 @@ Inline request middleware for sites that get mapped by autonomous AI recon agent
 Every decoy carries canary credentials, watermarked with keys derived from your API key (HKDF-SHA256). When one of them is presented to a real route, the middleware recognises it in memory and answers `401` in under a millisecond, before your app is called. The watermark also says which decoy the credential came from, so CounterRealm can link the addresses a rotating proxy used and contain them for two hours.
 
 - No runtime dependencies. Runs on Node.js 20+, Next.js, Bun, Hono and Cloudflare Workers.
-- Ordinary requests are decided in memory. Their bodies, cookies and query strings are never read, and nothing about them is sent anywhere.
+- Ordinary requests are decided in memory. Their bodies, cookies, headers, paths and client addresses are never sent anywhere; only aggregate integer counts (`clean_delta` and local check duration in microseconds) piggyback onto periodic `POST /v1/sync` heartbeats for console analytics.
 - A decoy is only ever served on a trap path: a URL signed with your key (advertised via `Link`, `X-SourceMap`, and `/robots.txt`), or a built-in static dotfile probe path if you opt in with `dotfiles: true`. No ordinary route of your app is ever answered with generated content.
 - Static dotfiles (`/.env`, `/.git/config`, `/wp-config.php`, `/dump.sql`, `/terraform.tfstate`) pass straight through to your app (`404`) or upstream WAF (`403`) by default, keeping CI/CD gates and compliance scanners clean without extra exclusions.
 - Hook headers (`X-SourceMap`, `Link`) are automatically omitted for standard infrastructure healthcheck `User-Agent`s (`kube-probe/`, `ELB-HealthChecker/`, `Fly-Healthcheck`, `GoogleHC/`, `Vercel`, `Checkly`, `DatadogSynthetics`, `UptimeRobot`), while `<1ms` local `401` canary rejection stays active for every request.
 - An address is refused only on API routes by default, because one public address can be a whole office or a mobile carrier.
 - If CounterRealm is slow or down, probes reach your app as usual after 400 ms at most.
 
-> **Privacy notice.** Ordinary requests stay on your server: their bodies, cookies and query strings are never read, and nothing about them is sent. Data goes to CounterRealm only when a client requests a trap path or presents a canary credential. It can include that client's IP address and `User-Agent`. The full list, and the settings that reduce it, are in the [privacy notice](#privacy-notice) below.
+> **Privacy notice.** Ordinary requests stay on your server: their bodies, cookies, query strings, paths and client addresses are never read or sent; only aggregate integer counts (clean request count and total local check microseconds) piggyback onto `POST /v1/sync` for console charts. Per-request data goes to CounterRealm only when a client requests a trap path or presents a canary credential, and can include that client's IP address and `User-Agent`. The full list, and the settings that reduce it, are in the [privacy notice](#privacy-notice) below.
 
 ## Install
 
@@ -301,11 +301,11 @@ Drill tokens never contain you.
 
 This notice describes what the package reads, what it sends to CounterRealm, and how long the CounterRealm service keeps it. Questions, and reports of a privacy or security problem, go to [security@counterrealm.com](mailto:security@counterrealm.com).
 
-### Ordinary requests: nothing
+### Ordinary requests: aggregate counters only
 
 The decision is made in memory from the path, the credential headers named above, the address source you configured, and the browser's `Sec-Fetch-*` and `Origin` headers. The request body is not read, so raw-body signature checks (Stripe webhooks, for example) are unaffected. `Cookie` is not read. A credential is compared with the canary formats in memory; for a bearer JWT that means looking for a canary identifier in its `jti` claim and at no other claim. A credential that is not a canary is never stored, logged or sent.
 
-The one background call that is unrelated to any request is `GET /v1/sync`, which fetches changes to the containment list at most every 45 seconds while the instance has traffic (in up to 16 requests in a row when the list is long). It carries a cursor and nothing else.
+The one background call that is unrelated to any individual request is `POST /v1/sync`, which fetches changes to the containment list at most every 30 seconds (or once 5,000 clean requests accumulate) while the instance has traffic (in up to 16 requests in a row when the list is long). Alongside the cursor it piggybacks only aggregate integer deltas (`clean_delta`, `check_us_delta`, `suppressed_401_delta`, and `sdk_version`) — never any path, IP address, cookie, header, or request body.
 
 ### A canary credential is presented, or an address becomes contained
 
@@ -328,7 +328,7 @@ These are not your app's traffic: a trap path is a built-in probe path such as `
 - The only third party is the `endpoint` you configure. The default is `https://api.counterrealm.com`.
 - The one other request the package can make is for your own site's `robots.txt`, on the hosts you list in `allowedHosts`. It carries a signed marker and nothing of the visitor's.
 - Each call is authenticated with a key derived from your API key. The API key itself is never sent.
-- The package reads two environment variables (`COUNTERREALM_API_KEY`, `COUNTERREALM_ENDPOINT`) and no others. It writes nothing to disk, sets no cookies, and does not measure or report your ordinary traffic.
+- The package reads two environment variables (`COUNTERREALM_API_KEY`, `COUNTERREALM_ENDPOINT`) and no others. It writes nothing to disk, sets no cookies, and reports no per-request details (paths, IPs, headers, or bodies) for your ordinary traffic — only aggregate clean-request counts and check microseconds on `/v1/sync`.
 
 ### How long CounterRealm keeps it
 

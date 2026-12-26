@@ -58,8 +58,11 @@ test('node adapter: request stream untouched, decoys, the one local 401, contain
   try {
     const payload = 'x'.repeat(300_000)
     assert.equal(await (await send('/api/webhooks/stripe', '203.0.113.1', { method: 'POST', body: payload })).text(), payload)
-    // Only the list sync has gone out, and it carries nothing.
-    assert.deepEqual(plane.calls.map((c) => [c.path, c.raw]), [['/v1/sync?cursor=', '']])
+    // Only the list sync has gone out, carrying strictly aggregate heartbeat integers (no customer data).
+    assert.deepEqual(plane.calls.map((c) => c.path), ['/v1/sync?cursor='])
+    const syncBody = JSON.parse(plane.calls[0]!.raw) as Record<string, unknown>
+    assert.deepEqual(Object.keys(syncBody).sort(), ['check_us_delta', 'clean_delta', 'sdk_version', 'suppressed_401_delta'])
+    assert.ok(!plane.calls[0]!.raw.includes('/api/webhooks/stripe') && !plane.calls[0]!.raw.includes('203.0.113.1'))
 
     const probe = await send(templates.openapiPath, '198.51.100.1')
     assert.equal(probe.headers.get('x-powered-by'), 'Express')

@@ -67,8 +67,11 @@ test('ordinary routes are decided in memory: body unread, and nothing about the 
   assert.ok(average < 1, `average ${average.toFixed(4)}ms`)
   for (const req of requests) assert.equal(req.bodyUsed, false)
   assert.equal(await requests[0]!.text(), payload)
-  // The one outbound call is the list sync, which is a GET with no request data in it.
-  assert.deepEqual(plane.calls.map((c) => [c.path, c.raw]), [['/v1/sync?cursor=', '']])
+  // The one outbound call is the list sync, carrying strictly aggregate heartbeat integers (no request data).
+  assert.deepEqual(plane.calls.map((c) => c.path), ['/v1/sync?cursor='])
+  const syncBody = JSON.parse(plane.calls[0]!.raw) as Record<string, unknown>
+  assert.deepEqual(Object.keys(syncBody).sort(), ['check_us_delta', 'clean_delta', 'sdk_version', 'suppressed_401_delta'])
+  assert.ok(!plane.calls[0]!.raw.includes('/api/checkout') && !plane.calls[0]!.raw.includes('secret'))
 })
 
 test('a new instance fetches the quarantine list on its first request, without making it wait', async () => {
@@ -1207,4 +1210,88 @@ test('hiveImmunity: an address on the cross-tenant list is refused on the first 
   assert.equal(await (await off.send('/api/v1/users', listed)).text(), 'app')
   await off.settled()
   assert.equal(plane.calls.at(-1)!.path, '/v1/sync?cursor=')
+})
+
+test('0.1.3 clean-traffic heartbeat: accumulates in RAM, delivers on POST /v1/sync, and restores deltas on failure', async () => {
+  const { engine, run, settled } = directEngine(plane, { trustedProxies: 0 })
+
+  // First clean request triggers initial sync (sdk_version heartbeat), then records itself in pending counters.
+  assert.equal(await run('/api/orders', { peer: '198.51.100.10' }), null)
+  await settled()
+  assert.equal(paths('/v1/sync').length, 1)
+  const firstSync = JSON.parse(paths('/v1/sync')[0]!.raw) as Record<string, unknown>
+  assert.equal(firstSync.sdk_version, '0.1.3')
+  assert.equal(firstSync.suppressed_401_delta, 0)
+
+  // Next 24 clean requests make zero synchronous or background outbound calls within the 30s interval.
+  const callsBefore = plane.calls.length
+  for (let i = 0; i < 24; i++) {
+    assert.equal(await run(`/api/items/${i}`, { peer: '198.51.100.10' }), null)
+  }
+  await settled()
+  assert.equal(plane.calls.length, callsBefore)
+  assert.equal(engine.state.pendingCleanRequests, 25)
+  assert.ok(engine.state.pendingCheckUs >= 25)
+
+  // A failing /v1/sync must restore snapshotted deltas without dropping counts.
+  plane.behaviour.mode = '401'
+  await engine.sync()
+  assert.equal(engine.state.pendingCleanRequests, 25)
+  assert.ok(engine.state.pendingCheckUs >= 25)
+
+  // Once the control plane recovers, the next sync delivers the exact accumulated count and zeroes pending.
+  plane.behaviour.mode = 'ok'
+  const syncsBefore = paths('/v1/sync').length
+  await engine.sync()
+  assert.equal(paths('/v1/sync').length, syncsBefore + 1)
+  const recovered = JSON.parse(paths('/v1/sync').at(-1)!.raw) as Record<string, unknown>
+  assert.equal(recovered.clean_delta, 25)
+  assert.ok(typeof recovered.check_us_delta === 'number' && recovered.check_us_delta >= 25)
+  assert.equal(recovered.suppressed_401_delta, 0)
+  assert.equal(recovered.sdk_version, '0.1.3')
+  assert.equal(engine.state.pendingCleanRequests, 0)
+  assert.equal(engine.state.pendingCheckUs, 0)
+})
+
+test('0.1.3 clean-traffic heartbeat: waitUntil triggers at 30s or 5,000 clean requests without stampeding', async () => {
+  plane.behaviour.syncDelayMs = 80
+  const { engine, run, settled } = directEngine(plane, { trustedProxies: 0 })
+
+  assert.equal(await run('/api/health', { peer: '198.51.100.11' }), null)
+  await settled()
+  const syncsAfterFirst = paths('/v1/sync').length
+
+  // Simulate 30s elapsed and fire 10 concurrent clean requests: syncInFlight must allow exactly 1 sync.
+  engine.state.lastSyncMs = Date.now() - 31_000
+  await Promise.all(Array.from({ length: 10 }, () => run('/api/health', { peer: '198.51.100.11' })))
+  await settled()
+  assert.equal(paths('/v1/sync').length, syncsAfterFirst + 1)
+
+  // Simulate reaching the 5,000-request volume threshold within 30s: triggers immediately via waitUntil.
+  engine.state.lastSyncMs = Date.now()
+  engine.state.pendingCleanRequests = 4_999
+  engine.state.pendingCheckUs = 200_000
+  assert.equal(await run('/api/health', { peer: '198.51.100.11' }), null)
+  await settled()
+  assert.equal(paths('/v1/sync').length, syncsAfterFirst + 2)
+  const volumeSync = JSON.parse(paths('/v1/sync').at(-1)!.raw) as Record<string, unknown>
+  assert.equal(volumeSync.clean_delta, 5_000)
+})
+
+test('0.1.3 clean-traffic heartbeat: paginated multi-page sync only sends clean_delta on page 0', async () => {
+  const all = Array.from({ length: 300 }, (_, i) => ({ ip_or_hash: `198.51.101.${1 + (i % 250)}`, expires_at_ms: inAnHour() }))
+  plane.behaviour.onSync = (cursor) => {
+    const from = Number(cursor || 0)
+    const slice = all.slice(from, from + 256)
+    return { cursor: String(from + slice.length), quarantined_ips: slice }
+  }
+  const { engine } = directEngine(plane, { trustedProxies: 0 })
+  engine.state.pendingCleanRequests = 42
+  engine.state.pendingCheckUs = 2100
+  await engine.sync()
+
+  const syncPayloads = paths('/v1/sync').map((c) => JSON.parse(c.raw) as Record<string, unknown>)
+  assert.equal(syncPayloads.length, 2)
+  assert.equal(syncPayloads[0]!.clean_delta, 42)
+  assert.equal(syncPayloads[1]!.clean_delta, 0)
 })

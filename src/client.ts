@@ -62,6 +62,13 @@ export interface TelemetryEvent {
   probe_kind?: ProbeKind
 }
 
+export interface SyncMetrics {
+  clean_delta: number
+  check_us_delta: number
+  suppressed_401_delta: number
+  sdk_version: string
+}
+
 export interface SyncResponse {
   cursor?: unknown
   quarantined_ips?: unknown
@@ -186,10 +193,15 @@ export class ControlPlaneClient {
     }
   }
 
-  async sync(cursor: string, hive = false, timeoutMs = BACKGROUND_TIMEOUT_MS): Promise<SyncResponse | null> {
+  async sync(
+    cursor: string,
+    hive = false,
+    timeoutMs = BACKGROUND_TIMEOUT_MS,
+    metrics?: SyncMetrics,
+  ): Promise<SyncResponse | null> {
     try {
       const qs = `cursor=${encodeURIComponent(cursor)}${hive ? '&hive=1' : ''}`
-      const response = await this.request(`/v1/sync?${qs}`, timeoutMs)
+      const response = await this.request(`/v1/sync?${qs}`, timeoutMs, metrics)
       if (response.status !== 200) {
         this.rejected(response)
         return null

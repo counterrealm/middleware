@@ -246,9 +246,14 @@ interface Config {
 }
 
 const DEFAULT_ENDPOINT = 'https://api.counterrealm.com'
+const SDK_VERSION = '0.1.3'
 const VERIFY_PATH = '/api/__counterrealm_verify'
 const LOOPBACK_HEADER = 'x-cr-internal'
-const SYNC_INTERVAL_MS = 45_000
+const SYNC_INTERVAL_MS = 30_000
+const SYNC_CLEAN_THRESHOLD = 5_000
+const MAX_PENDING_CLEAN_REQUESTS = 50_000_000
+const MAX_PENDING_CHECK_US = 50_000_000 * 1_000_000
+const MAX_PENDING_SUPPRESSED_401 = 10_000_000
 /** Entries of one kind in a full `/v1/sync` page; a full page is followed by another request. */
 const SYNC_PAGE_SIZE = 256
 /** Pages fetched in one sync round, so a huge backlog cannot hold a request's background work open. */
@@ -554,6 +559,7 @@ export class Engine {
   }
 
   private async decide(req: EngineRequest, ctx: Context): Promise<Reply | null> {
+    const startMs = nowHighResMs()
     const { state, config } = this
     const { keys, templates } = ctx
     const { headers, pathname } = req
@@ -724,7 +730,13 @@ export class Engine {
       return trap.signed || canaryContained || ipBlocked ? this.notFound() : null
     }
 
-    // 10. Everyone else.
+    // 10. Everyone else: clean pass-through traffic (zero PII/paths/IPs recorded).
+    if (!replay && !ipContained) {
+      const elapsedUs = Math.max(1, Math.round((nowHighResMs() - startMs) * 1000))
+      state.pendingCleanRequests = Math.min(MAX_PENDING_CLEAN_REQUESTS, state.pendingCleanRequests + 1)
+      state.pendingCheckUs = Math.min(MAX_PENDING_CHECK_US, state.pendingCheckUs + elapsedUs)
+      this.startSync(req, ctx)
+    }
     this.flush(req, ctx)
     return null
   }
@@ -1096,15 +1108,28 @@ export class Engine {
 
   // ----------------------------------------------------------------- sync
 
-  /** The first request starts the first sync, so a new instance learns the quarantine list at once. */
+  /**
+   * Triggers a non-blocking background sync (via `waitUntil` on edge runtimes)
+   * on the first request, every SYNC_INTERVAL_MS (30s), or once pending clean
+   * traffic reaches SYNC_CLEAN_THRESHOLD (5,000 requests), guarded by
+   * `syncInFlight` so concurrent traffic never stampedes `/v1/sync`.
+   */
   private startSync(req: EngineRequest, ctx: Context): void {
     const { state } = this
+    if (state.syncInFlight) return
     const now = Date.now()
     const first = state.lastSyncMs === 0
-    if (!first && now - state.lastSyncMs <= SYNC_INTERVAL_MS) return
+    const dueByTime = !first && now - state.lastSyncMs >= SYNC_INTERVAL_MS
+    const dueByVolume = !first && state.pendingCleanRequests >= SYNC_CLEAN_THRESHOLD
+    if (!first && !dueByTime && !dueByVolume) return
     state.lastSyncMs = now
+    state.syncInFlight = true
     // With hiveImmunity the first ordinary request waits for this, so it gets the decoy time budget.
-    const work = this.sync(ctx.client, first && this.options.hiveImmunity ? (this.options.timeoutMs ?? 400) : undefined).catch(() => {})
+    const work = this.sync(ctx.client, first && this.options.hiveImmunity ? (this.options.timeoutMs ?? 400) : undefined)
+      .catch(() => {})
+      .finally(() => {
+        state.syncInFlight = false
+      })
     if (first) {
       state.firstSync = work.then(() => {
         state.firstSync = null
@@ -1150,10 +1175,42 @@ export class Engine {
     const { state } = this
     const c = client ?? (await this.context())?.client
     if (!c) return
+
+    const cleanDelta = state.pendingCleanRequests
+    const checkUsDelta = state.pendingCheckUs
+    const suppressed401Delta = state.pendingSuppressed401
+    state.pendingCleanRequests = 0
+    state.pendingCheckUs = 0
+    state.pendingSuppressed401 = 0
+
     for (let page = 0; page < MAX_SYNC_PAGES; page++) {
       const cursor = state.syncCursor
-      const data = await c.sync(cursor, Boolean(this.options.hiveImmunity), page === 0 ? timeoutMs : undefined)
-      if (!data) return
+      const metrics =
+        page === 0
+          ? {
+              clean_delta: cleanDelta,
+              check_us_delta: checkUsDelta,
+              suppressed_401_delta: suppressed401Delta,
+              sdk_version: SDK_VERSION,
+            }
+          : {
+              clean_delta: 0,
+              check_us_delta: 0,
+              suppressed_401_delta: 0,
+              sdk_version: SDK_VERSION,
+            }
+      const data = await c.sync(cursor, Boolean(this.options.hiveImmunity), page === 0 ? timeoutMs : undefined, metrics)
+      if (!data) {
+        if (page === 0) {
+          state.pendingCleanRequests = Math.min(MAX_PENDING_CLEAN_REQUESTS, state.pendingCleanRequests + cleanDelta)
+          state.pendingCheckUs = Math.min(MAX_PENDING_CHECK_US, state.pendingCheckUs + checkUsDelta)
+          state.pendingSuppressed401 = Math.min(
+            MAX_PENDING_SUPPRESSED_401,
+            state.pendingSuppressed401 + suppressed401Delta,
+          )
+        }
+        return
+      }
       const quarantined = asArray(data.quarantined_ips)
       const released = asArray(data.released_ips)
       const revoked = asArray(data.revoked_token_sha256)
@@ -1194,6 +1251,10 @@ export class Engine {
       if (!full || state.syncCursor === cursor) return
     }
   }
+}
+
+function nowHighResMs(): number {
+  return typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now()
 }
 
 function asArray(value: unknown): unknown[] {
