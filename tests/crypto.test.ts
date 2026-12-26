@@ -134,6 +134,100 @@ test('1,000 genuine credentials and every tampered canary are rejected', async (
   }
 })
 
+test('every canary verifies, whatever the tenant prefix makes it look like', async () => {
+  const [{ keys }, { keys: other }] = await Promise.all([tenant(KEY_A), tenant(KEY_B)])
+  const b64 = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url')
+  // A prefix that is itself the header and payload of a well-formed JWT, with a jti of the canary's length.
+  const jwtPrefix = `${b64({ alg: 'HS256', typ: 'JWT' })}.${b64({ sub: 'svc', jti: 'A'.repeat(31) })}.`
+  const prefixes: [prefix: string, rounds: number][] = [
+    ['ey', 4000], // one body in 62 starts with "J"
+    ['e', 4000], // one in 3,844 starts with "yJ"
+    ['', 500],
+    ['eyJ', 500],
+    ['eyJhbGciOi.', 500],
+    ['eyJhbGciOi.e30.', 500],
+    [jwtPrefix, 500],
+    ['ghp_', 500],
+    ['ghp_0a1B', 500], // the length of a GitHub token
+    ['sk_live_51', 500],
+    [PREFIX, 500],
+  ]
+  for (const [prefix, rounds] of prefixes) {
+    let opensLikeJwt = 0
+    for (let i = 0; i < rounds; i++) {
+      const input = { trapId: 7 + (i % 5), reconIpHash: i % 4096, issuedMinute: 100 + i, deterministicKey: `prefix:${i}` }
+      const token = await mintToken(keys, 'custom_prefix', input, prefix)
+      assert.deepEqual(
+        await verifyToken(keys, token, prefix),
+        { trapId: input.trapId, issuedMinute: input.issuedMinute, reconIpHash: input.reconIpHash, isFireDrill: false },
+        `prefix ${JSON.stringify(prefix)}: ${token} did not verify`,
+      )
+      assert.equal(await verifyToken(other, token, prefix), null)
+      // One changed character of the body is one too many.
+      const at = prefix.length + (i % 32)
+      const forged = token.slice(0, at) + (token[at] === 'x' ? 'y' : 'x') + token.slice(at + 1)
+      assert.equal(await verifyToken(keys, forged, prefix), null)
+      if (token.startsWith('eyJ')) opensLikeJwt++
+    }
+    if (prefix === 'ey') assert.ok(opensLikeJwt >= 20, `only ${opensLikeJwt} of ${rounds} bodies completed "eyJ"`)
+    if (prefix.startsWith('eyJ')) assert.equal(opensLikeJwt, rounds)
+  }
+
+  // With no prefix at all, one body in 238,328 opens like a JWT. This is one of them.
+  const found = await mintToken(
+    keys,
+    'custom_prefix',
+    { trapId: 81, isFireDrill: true, issuedMinute: 1, deterministicKey: 'opens-like-a-jwt:49492' },
+    '',
+  )
+  assert.match(found, /^eyJ[0-9A-Za-z]{29}$/)
+  assert.deepEqual(await verifyToken(keys, found, ''), { trapId: 81, issuedMinute: 1, reconIpHash: 0, isFireDrill: true })
+  // Found by search: under this prefix the canary is also a well-formed GitHub token, checksum
+  // included. The checksum matching does not stop it being verified by its prefix.
+  const vectorKeys = await deriveKeyring('parity-vector-key-not-a-secret')
+  const githubShaped = await mintToken(
+    vectorKeys,
+    'custom_prefix',
+    { trapId: 4242, reconIpHash: 99, issuedMinute: 777, deterministicKey: 'github-shaped:859' },
+    'ghp_SAPJ',
+  )
+  assert.match(githubShaped, /^ghp_[0-9A-Za-z]{36}$/)
+  assert.deepEqual(await verifyToken(vectorKeys, githubShaped, 'ghp_SAPJ'), {
+    trapId: 4242,
+    issuedMinute: 777,
+    reconIpHash: 99,
+    isFireDrill: false,
+  })
+  assert.equal(await verifyToken(vectorKeys, githubShaped, 'ghp_0000'), null)
+
+  // It is recognised wherever a credential is read, and only with the prefix it was minted under.
+  const reader = (authorization: string) => ({
+    get: (name: string) => (name === 'authorization' ? authorization : null),
+    keys: () => ['authorization'],
+  })
+  const eyCanary = await (async () => {
+    for (let i = 0; ; i++) {
+      const token = await mintToken(keys, 'custom_prefix', { trapId: 12, deterministicKey: `bearer:${i}` }, 'ey')
+      if (token.startsWith('eyJ')) return token
+    }
+  })()
+  assert.equal((await verifyAuthHeadersLocally(keys, reader(`Bearer ${eyCanary}`), { tokenPrefix: 'ey' }))?.trapId, 12)
+  assert.equal(await verifyAuthHeadersLocally(keys, reader(`Bearer ${eyCanary}`), { tokenPrefix: PREFIX }), null)
+
+  // The other shapes are unchanged under such a prefix: a JWT canary is read as a JWT (with or
+  // without its signature), and a GitHub-shaped one by its checksum.
+  for (const prefix of ['ey', 'eyJ', jwtPrefix, 'ghp_0a1B']) {
+    const jwt = await mintToken(keys, 'jwt_like', { trapId: 33 }, prefix)
+    assert.equal((await verifyToken(keys, jwt, prefix))?.trapId, 33)
+    assert.equal((await verifyToken(keys, jwt.split('.').slice(0, 2).join('.'), prefix))?.trapId, 33)
+    assert.equal((await verifyToken(keys, await mintToken(keys, 'github_like', { trapId: 34 }, prefix), prefix))?.trapId, 34)
+    assert.equal((await verifyToken(keys, await mintToken(keys, 'stripe_like', { trapId: 35 }, prefix), prefix))?.trapId, 35)
+  }
+  // A well-formed JWT or GitHub token that is not ours still verifies as nothing.
+  const foreignJwt = `${b64({ alg: 'HS256' })}.${b64({ jti: randomBytes(23).toString('base64url') })}.${randomBytes(32).toString('base64url')}`
+  for (const prefix of ['ey', 'eyJ', jwtPrefix, PREFIX]) assert.equal(await verifyToken(keys, foreignJwt, prefix), null)
+})
+
 test('tokens are found in every supported header, and by synced digest', async () => {
   const { keys } = await tenant(KEY_A)
   const token = await mintToken(keys, 'stripe_like', { trapId: 77 }, PREFIX)

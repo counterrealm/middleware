@@ -332,16 +332,26 @@ function jwtId(token: string): Uint8Array | null {
   }
 }
 
-/** Verifies one candidate credential. No HMAC runs unless its shape already matches. */
+/**
+ * Verifies one candidate credential. No HMAC runs unless its shape already matches.
+ *
+ * The shapes are tried in turn and none of them is exclusive: a candidate that
+ * opens like a JWT, or has the form of a GitHub token, and does not carry a
+ * watermark as one is still tried against the tenant's prefix. A prefix such as
+ * `ey` gives one opaque canary in 62 a body that completes `eyJ`; it has none
+ * of a JWT's structure and is recognised by its prefix like any other.
+ */
 export async function verifyToken(keys: Keyring, token: string, tokenPrefix: string): Promise<TokenMetadata | null> {
   if (token.startsWith('eyJ')) {
     const sealed = jwtId(token)
-    return sealed ? open(keys, sealed) : null
+    const metadata = sealed ? await open(keys, sealed) : null
+    if (metadata) return metadata
   }
   if (token.startsWith(GITHUB_PREFIX) && token.length === GITHUB_PREFIX.length + GITHUB_BODY_CHARS + GITHUB_CRC_CHARS) {
     const body = token.slice(GITHUB_PREFIX.length, -GITHUB_CRC_CHARS)
     if (BASE62_PATTERN.test(body) && token.endsWith(base62(BigInt(crc32(body)), GITHUB_CRC_CHARS))) {
-      return open(keys, decodeBase62(body, HEAD_BYTES + GITHUB_TAG_BYTES))
+      const metadata = await open(keys, decodeBase62(body, HEAD_BYTES + GITHUB_TAG_BYTES))
+      if (metadata) return metadata
     }
   }
   for (const prefix of [STRIPE_PREFIX, tokenPrefix]) {
